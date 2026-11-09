@@ -1,0 +1,55 @@
+#!/bin/sh
+
+TAG="wifi-ath11k-watchdog"
+STATE="/tmp/wifi-ath11k-watchdog.failures"
+LOCK="/tmp/wifi-ath11k-watchdog.lock"
+
+[ -e "$LOCK" ] && exit 0
+touch "$LOCK" || exit 0
+trap 'rm -f "$LOCK"' EXIT
+
+radio_expected() {
+	[ "$(uci -q get wireless.$1.disabled)" != "1" ]
+}
+
+radio_present() {
+	iw dev 2>/dev/null | grep -q "phy$1-ap"
+}
+
+failed=""
+radio_expected radio0 && ! radio_present 0 && failed="$failed radio0"
+radio_expected radio1 && ! radio_present 1 && failed="$failed radio1"
+
+if [ -z "$failed" ]; then
+	rm -f "$STATE"
+	exit 0
+fi
+
+count=0
+[ -r "$STATE" ] && read -r count < "$STATE"
+count=$((count + 1))
+echo "$count" > "$STATE"
+logger -t "$TAG" "health check $count/3 failed:$failed"
+[ "$count" -lt 3 ] && exit 0
+
+# Preserve the useful tail in remote syslog before recovery erases it.
+logger -t "$TAG" "capturing evidence before recovery; uptime: $(uptime)"
+dmesg | tail -n 250 | logger -t "${TAG}-kernel"
+logread | tail -n 250 | logger -t "${TAG}-system"
+
+logger -t "$TAG" "attempting wifi reload"
+wifi reload
+sleep 30
+
+failed=""
+radio_expected radio0 && ! radio_present 0 && failed="$failed radio0"
+radio_expected radio1 && ! radio_present 1 && failed="$failed radio1"
+if [ -z "$failed" ]; then
+	logger -t "$TAG" "wifi reload recovered all expected radios"
+	rm -f "$STATE"
+	exit 0
+fi
+
+logger -t "$TAG" "wifi reload failed; rebooting for:$failed"
+sync
+reboot
